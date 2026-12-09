@@ -12,4 +12,4 @@ run_worker_first = ["/api/*"]
 [[d1_databases]]
 binding = "DB"
 database_name = "gradecut"
-database_id = "여기에_D1_데이터베이스_ID"
+database_id = "34547393-3e00-4fc1-b704-cdbde08b398d34547393-3e00-4fc1-b704-cdbde08b398d"
