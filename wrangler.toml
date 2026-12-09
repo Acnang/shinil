@@ -1,0 +1,15 @@
+name = "gradecut"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# 화면(public 폴더)은 Worker가 함께 서빙하고, /api/* 만 Worker 코드가 처리합니다.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+# 데이터베이스(D1). 아래 database_id 는 D1 생성 후 나오는 ID로 바꿔주세요.
+[[d1_databases]]
+binding = "DB"
+database_name = "gradecut"
+database_id = "여기에_D1_데이터베이스_ID"
