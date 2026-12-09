@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>우리학교 등급컷 예측</title>
+<title>신일고 등급컷 예측</title>
 <style>
 :root{--bg:#f6f7fb;--card:#fff;--ink:#1d2433;--sub:#667085;--line:#e4e7ee;--pri:#3b5bdb;--pri2:#edf0ff;--bad:#d9480f;--ok:#2b8a3e}
 @media (prefers-color-scheme:dark){:root{--bg:#12151c;--card:#1b2029;--ink:#e8ebf2;--sub:#98a2b3;--line:#2c3340;--pri:#7c93ff;--pri2:#232a44;--bad:#ff8a5c;--ok:#69db7c}}
@@ -44,7 +44,7 @@ pre{white-space:pre-wrap;word-break:break-word;font:inherit;margin:8px 0}
 </head>
 <body>
 <header>
-  <h1>📊 우리학교 등급컷 · 2026-2학기</h1>
+  <h1> 신일고 2,3학년 등급컷 · 2026-2학기</h1>
   <span id="who" class="muted"></span>
   <button class="btn sm" id="authBtn">로그인</button>
 </header>
@@ -260,7 +260,7 @@ function openAuth() {
         h("button", { class: "btn sm " + (signup ? "pri" : ""), onclick: () => { signup = true; draw(); } }, "가입")),
       u, p,
       signup ? [sn, rn,
-        h("p", { class: "muted" }, "학번과 이름은 계정 신원 확인(도용·악성 이용 방지) 목적으로만 수집하며, 관리자(교사)만 열람할 수 있어요. 다른 학생에게는 '학생1234' 같은 익명 닉네임만 보여요. 이용 종료 후 삭제합니다."),
+        h("p", { class: "muted" }, "학번과 이름은 계정 신원 확인(도용·악성 이용 방지) 목적으로만 수집하며, 관리자만 열람할 수 있어요. 다른 신붕이에게는 '신붕이1234' 같은 익명 닉네임만 보여요. 이용 종료 후 삭제합니다."),
         h("label", { style: "display:flex;align-items:center" }, ag, "위 내용에 동의합니다")] : null,
       h("button", { class: "btn pri", style: "width:100%;margin-top:8px", onclick: async () => {
         try {
