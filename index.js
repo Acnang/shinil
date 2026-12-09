@@ -1,5 +1,6 @@
 import { SUBJECTS, SUBJECT_MAP } from "./subjects.js";
 import { computeStats, gradeOf, rankOf } from "./stats.js";
+import PAGE from "./html.js";
 
 const enc = new TextEncoder();
 const now = () => Math.floor(Date.now() / 1000);
@@ -83,7 +84,8 @@ async function ensureAdmin(env) {
       .bind(pw, salt, now())
       .run();
   }
-  adminChecked = true;
+  // 비밀번호(비밀값)가 아직 없으면 다음 요청 때 다시 시도하도록 표시하지 않음
+  if (a || env.ADMIN_PASSWORD) adminChecked = true;
 }
 
 async function getUser(req, env) {
@@ -123,7 +125,9 @@ async function loadScores(env, subjectId, verifiedOnly) {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
-    if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(req);
+    if (!url.pathname.startsWith("/api/")) {
+      return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" } });
+    }
     try {
       return await handle(req, env, url);
     } catch (e) {
