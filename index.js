@@ -88,6 +88,9 @@ async function ensureSchema(env) {
   try {
     await env.DB.prepare("ALTER TABLE scores ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'").run();
   } catch {}
+  try {
+    await env.DB.prepare("ALTER TABLE posts ADD COLUMN views INTEGER NOT NULL DEFAULT 0").run();
+  } catch {}
   schemaChecked = true;
 }
 
@@ -203,17 +206,52 @@ async function handle(req, env, url) {
   const needAdmin = () => (isAdmin ? null : err("권한이 없어요.", 403));
   let m;
 
-  /* --- 실시간 접속자 하트비트 --- */
+  /* --- 실시간 접속자 정밀 측정 (탭 세션 기반 10초 하트비트 + 즉시 이탈 처리) --- */
   if (method === "POST" && path === "/api/ping") {
     const b = await readBody(req);
-    const vid = String(b.visitorId || ip).slice(0, 64);
+    const vid = String(b.visitorId || "").trim().slice(0, 64);
     const ts = now();
-    await env.DB.batch([
-      env.DB.prepare("INSERT INTO active_visitors(visitor_id, last_seen) VALUES(?, ?) ON CONFLICT(visitor_id) DO UPDATE SET last_seen=excluded.last_seen").bind(vid, ts),
-      env.DB.prepare("DELETE FROM active_visitors WHERE last_seen < ?").bind(ts - 90),
-    ]);
+    const stmts = [env.DB.prepare("DELETE FROM active_visitors WHERE last_seen < ?").bind(ts - 25)];
+    if (vid) {
+      stmts.unshift(
+        env.DB.prepare("INSERT INTO active_visitors(visitor_id, last_seen) VALUES(?, ?) ON CONFLICT(visitor_id) DO UPDATE SET last_seen=excluded.last_seen").bind(vid, ts)
+      );
+    }
+    await env.DB.batch(stmts);
     const row = await env.DB.prepare("SELECT COUNT(*) c FROM active_visitors").first();
     return json({ online: Math.max(1, row?.c || 1) });
+  }
+
+  if (method === "POST" && path === "/api/leave") {
+    const b = await readBody(req);
+    const vid = String(b.visitorId || "").trim().slice(0, 64);
+    if (vid) {
+      await env.DB.prepare("DELETE FROM active_visitors WHERE visitor_id=?").bind(vid).run();
+    }
+    return json({ ok: true });
+  }
+
+  /* --- 실시간 한강 수온 조회 --- */
+  if (method === "GET" && path === "/api/hangang") {
+    try {
+      const r = await fetch("https://api.hangang.life/", { cf: { cacheTtl: 600 } });
+      if (r.ok) {
+        const data = await r.json();
+        const dat = data?.DATAs?.DATA?.HANGANG || {};
+        const stations = Object.entries(dat)
+          .filter(([, v]) => v && v.TEMP != null && !isNaN(Number(v.TEMP)))
+          .map(([k, v]) => ({ name: k, temp: Number(v.TEMP), time: v.LAST_UPDATE || "" }));
+        if (stations.length > 0) {
+          const avgTemp = Math.round((stations.reduce((a, b) => a + b.temp, 0) / stations.length) * 10) / 10;
+          const mainSt = stations.find((s) => s.name === "노량진" || s.name === "잠실" || s.name === "한강") || stations[0];
+          return json({ temp: mainSt.temp, station: mainSt.name, avgTemp, time: mainSt.time, live: true });
+        }
+      }
+    } catch {}
+    // 외부 API 일시 장애 시 현재 월(서울 한강 평균 수온) 기준 안내 값 반환
+    const month = new Date(Date.now() + 9 * 3600 * 1000).getUTCMonth() + 1;
+    const monthlyAvg = { 1: 2.1, 2: 2.8, 3: 6.5, 4: 11.8, 5: 17.2, 6: 21.5, 7: 24.8, 8: 26.4, 9: 22.6, 10: 16.9, 11: 10.4, 12: 4.3 };
+    return json({ temp: monthlyAvg[month] ?? 5.0, station: "한강 평균", live: false });
   }
 
   /* --- public info & 오늘의 시험 --- */
@@ -527,7 +565,7 @@ async function handle(req, env, url) {
     if (!validCategory(cat)) return err("게시판을 찾을 수 없어요.", 404);
     const page = Math.max(0, parseInt(url.searchParams.get("page") || "0", 10) || 0);
     const rows = await env.DB.prepare(
-      `SELECT p.id,p.title,p.created_at,p.hidden,u.id uid,u.role,
+      `SELECT p.id,p.title,p.views,p.created_at,p.hidden,u.id uid,u.role,
         (SELECT COUNT(*) FROM comments c WHERE c.post_id=p.id AND c.hidden=0) cc,
         (SELECT COUNT(*) FROM post_reactions pr WHERE pr.post_id=p.id) lkc,
         (SELECT COUNT(*) FROM reports r WHERE r.target_type='post' AND r.target_id=p.id) rc
@@ -540,6 +578,7 @@ async function handle(req, env, url) {
     const list = rows.results.slice(0, 30).map((r) => ({
       id: r.id,
       title: r.title,
+      views: r.views || 0,
       createdAt: r.created_at,
       hidden: !!r.hidden,
       author: nick(r.role, r.uid),
@@ -578,6 +617,8 @@ async function handle(req, env, url) {
       .bind(id)
       .first();
     if (!p || (!isAdmin && (p.hidden || p.suspended))) return err("글을 찾을 수 없어요.", 404);
+    await env.DB.prepare("UPDATE posts SET views = COALESCE(views, 0) + 1 WHERE id=?").bind(id).run();
+    const nextViews = (p.views || 0) + 1;
     const cs = await env.DB.prepare(
       `SELECT c.id,c.body,c.created_at,c.hidden,c.user_id,u.role,
         (SELECT COUNT(*) FROM reports r WHERE r.target_type='comment' AND r.target_id=c.id) rc
@@ -598,6 +639,7 @@ async function handle(req, env, url) {
         id: p.id,
         category: p.category,
         title: p.title,
+        views: nextViews,
         body: p.body,
         createdAt: p.created_at,
         hidden: !!p.hidden,
