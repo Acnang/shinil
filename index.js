@@ -70,6 +70,27 @@ async function limited(env, action, { ip, userId }, windowSec, max) {
 }
 
 /* ---------- auth ---------- */
+let schemaChecked = false;
+async function ensureSchema(env) {
+  if (schemaChecked) return;
+  try {
+    await env.DB.batch([
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS difficulty_votes (id INTEGER PRIMARY KEY AUTOINCREMENT, subject_id TEXT NOT NULL, level INTEGER NOT NULL, user_id INTEGER, device_hash TEXT, created_at INTEGER NOT NULL, UNIQUE (subject_id, user_id), UNIQUE (subject_id, device_hash))"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS today_exams (id INTEGER PRIMARY KEY AUTOINCREMENT, subject_id TEXT NOT NULL, period TEXT NOT NULL, status TEXT NOT NULL DEFAULT '진행중', sort_order INTEGER NOT NULL DEFAULT 0)"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS answer_keys (subject_id TEXT PRIMARY KEY, answers_json TEXT NOT NULL, updated_at INTEGER NOT NULL)"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS student_answers (id INTEGER PRIMARY KEY AUTOINCREMENT, subject_id TEXT NOT NULL, user_id INTEGER NOT NULL, answers_json TEXT NOT NULL, graded_score REAL, notified INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, UNIQUE (subject_id, user_id))"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS active_visitors (visitor_id TEXT PRIMARY KEY, last_seen INTEGER NOT NULL)"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS post_reactions (post_id INTEGER NOT NULL, user_id INTEGER NOT NULL, reaction TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (post_id, user_id, reaction))"),
+    ]);
+  } catch (e) {
+    console.error("ensureSchema tables:", e);
+  }
+  try {
+    await env.DB.prepare("ALTER TABLE scores ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'").run();
+  } catch {}
+  schemaChecked = true;
+}
+
 let adminChecked = false;
 async function ensureAdmin(env) {
   if (adminChecked) return;
@@ -172,6 +193,7 @@ async function handle(req, env, url) {
   const path = url.pathname;
   if (method !== "GET" && req.headers.get("x-requested-with") !== "fetch") return err("잘못된 요청이에요.", 400);
 
+  await ensureSchema(env);
   await ensureAdmin(env);
   const ip = (await sha256((req.headers.get("cf-connecting-ip") || "local") + (env.IP_SALT || ""))).slice(0, 16);
   const user = await getUser(req, env);
