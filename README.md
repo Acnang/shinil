@@ -1,4 +1,4 @@
-# 신일고등학교 등급컷 (신일컷) - Cloudflare Worker + D1
+# 신일고등학교 등급컷 (그레이드컷) - Cloudflare Worker + D1
 
 ## 적용 및 배포 방법 (기존 사이트에 안 바뀌던 이유 해결)
 1. Cloudflare D1 콘솔(또는 `wrangler d1 execute gradecut --file=schema.sql --remote`)에서 새 `schema.sql`을 실행해 테이블을 생성/갱신하세요.
