@@ -50,23 +50,6 @@ CREATE TABLE IF NOT EXISTS today_exams (
   sort_order INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE TABLE IF NOT EXISTS answer_keys (
-  subject_id TEXT PRIMARY KEY,
-  answers_json TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS student_answers (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  subject_id TEXT NOT NULL,
-  user_id INTEGER NOT NULL,
-  answers_json TEXT NOT NULL,
-  graded_score REAL,
-  notified INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  UNIQUE (subject_id, user_id)
-);
-
 CREATE TABLE IF NOT EXISTS active_visitors (
   visitor_id TEXT PRIMARY KEY,
   last_seen INTEGER NOT NULL
@@ -121,3 +104,9 @@ CREATE TABLE IF NOT EXISTS logs (
 );
 CREATE INDEX IF NOT EXISTS idx_logs_action ON logs(action, created_at);
 CREATE INDEX IF NOT EXISTS idx_logs_user ON logs(user_id, created_at);
+
+CREATE TABLE IF NOT EXISTS notices (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  content TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);

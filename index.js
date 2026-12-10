@@ -77,10 +77,9 @@ async function ensureSchema(env) {
     await env.DB.batch([
       env.DB.prepare("CREATE TABLE IF NOT EXISTS difficulty_votes (id INTEGER PRIMARY KEY AUTOINCREMENT, subject_id TEXT NOT NULL, level INTEGER NOT NULL, user_id INTEGER, device_hash TEXT, created_at INTEGER NOT NULL, UNIQUE (subject_id, user_id), UNIQUE (subject_id, device_hash))"),
       env.DB.prepare("CREATE TABLE IF NOT EXISTS today_exams (id INTEGER PRIMARY KEY AUTOINCREMENT, subject_id TEXT NOT NULL, period TEXT NOT NULL, status TEXT NOT NULL DEFAULT '진행중', sort_order INTEGER NOT NULL DEFAULT 0)"),
-      env.DB.prepare("CREATE TABLE IF NOT EXISTS answer_keys (subject_id TEXT PRIMARY KEY, answers_json TEXT NOT NULL, updated_at INTEGER NOT NULL)"),
-      env.DB.prepare("CREATE TABLE IF NOT EXISTS student_answers (id INTEGER PRIMARY KEY AUTOINCREMENT, subject_id TEXT NOT NULL, user_id INTEGER NOT NULL, answers_json TEXT NOT NULL, graded_score REAL, notified INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, UNIQUE (subject_id, user_id))"),
       env.DB.prepare("CREATE TABLE IF NOT EXISTS active_visitors (visitor_id TEXT PRIMARY KEY, last_seen INTEGER NOT NULL)"),
       env.DB.prepare("CREATE TABLE IF NOT EXISTS post_reactions (post_id INTEGER NOT NULL, user_id INTEGER NOT NULL, reaction TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (post_id, user_id, reaction))"),
+      env.DB.prepare("CREATE TABLE IF NOT EXISTS notices (id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT NOT NULL, created_at INTEGER NOT NULL)"),
     ]);
   } catch (e) {
     console.error("ensureSchema tables:", e);
@@ -140,34 +139,6 @@ async function loadScores(env, subjectId, verifiedOnly) {
     .bind(subjectId)
     .all();
   return rows.results;
-}
-
-function calculateGradedScore(studentAnswers, answerKey) {
-  // answerKey: [{ q: 1, ans: "3", pts: 4.5 }, ...]
-  // studentAnswers: { "1": "3", "2": "1", ... }
-  let total = 0;
-  for (const item of answerKey) {
-    const qKey = String(item.q);
-    const correctAns = String(item.ans || "").trim();
-    const userAns = String(studentAnswers[qKey] || "").trim();
-    if (correctAns !== "" && userAns === correctAns) {
-      total += Number(item.pts || 0);
-    }
-  }
-  return Math.round(total * 100) / 100;
-}
-
-async function gradeAndApplyStudent(env, subjectId, userId, studentAnswers, answerKey) {
-  const score = calculateGradedScore(studentAnswers, answerKey);
-  await env.DB.batch([
-    env.DB.prepare(
-      "UPDATE student_answers SET graded_score=?, notified=0 WHERE subject_id=? AND user_id=?"
-    ).bind(score, subjectId, userId),
-    env.DB.prepare(
-      "INSERT INTO scores(subject_id,score,user_id,source,created_at) VALUES(?,?,?,'auto',?) ON CONFLICT(subject_id,user_id) DO UPDATE SET score=excluded.score, source='auto', created_at=excluded.created_at"
-    ).bind(subjectId, score, userId, now()),
-  ]);
-  return score;
 }
 
 /* ---------- main ---------- */
@@ -259,27 +230,13 @@ async function handle(req, env, url) {
     return json({ open: GRADES_OPEN, subjects: SUBJECTS });
   }
 
-  if (method === "GET" && path === "/api/me") {
-    let notifications = [];
-    if (user) {
-      const rows = await env.DB.prepare(
-        "SELECT id, subject_id, graded_score FROM student_answers WHERE user_id=? AND graded_score IS NOT NULL AND notified=0"
-      ).bind(user.id).all();
-      notifications = rows.results.map((r) => ({
-        id: r.id,
-        subjectId: r.subject_id,
-        subjectName: SUBJECT_MAP[r.subject_id]?.name || r.subject_id,
-        score: r.graded_score,
-      }));
-    }
-    return json({ me: meView(user), notifications });
+  if (method === "GET" && path === "/api/notices") {
+    const rows = await env.DB.prepare("SELECT id, content, created_at FROM notices ORDER BY id DESC LIMIT 30").all();
+    return json({ notices: rows.results });
   }
 
-  if (method === "POST" && path === "/api/notifications/ack") {
-    const e = needUser();
-    if (e) return e;
-    await env.DB.prepare("UPDATE student_answers SET notified=1 WHERE user_id=? AND graded_score IS NOT NULL").bind(user.id).run();
-    return json({ ok: true });
+  if (method === "GET" && path === "/api/me") {
+    return json({ me: meView(user) });
   }
 
   if (method === "GET" && path === "/api/today") {
@@ -443,47 +400,6 @@ async function handle(req, env, url) {
     return json({ ok: true });
   }
 
-  /* --- 내 답안 올리기 (자동 채점 연동) --- */
-  if (method === "GET" && path === "/api/my-answers") {
-    const e = needUser();
-    if (e) return e;
-    const subId = url.searchParams.get("subject");
-    const row = await env.DB.prepare("SELECT answers_json, graded_score, created_at FROM student_answers WHERE subject_id=? AND user_id=?")
-      .bind(subId, user.id).first();
-    const keyRow = await env.DB.prepare("SELECT updated_at FROM answer_keys WHERE subject_id=?").bind(subId).first();
-    return json({
-      saved: row ? { answers: JSON.parse(row.answers_json), gradedScore: row.graded_score, createdAt: row.created_at } : null,
-      hasAnswerKey: !!keyRow,
-    });
-  }
-
-  if (method === "POST" && path === "/api/my-answers") {
-    const e = needActive();
-    if (e) return e;
-    const b = await readBody(req);
-    const sub = SUBJECT_MAP[b.subjectId];
-    if (!sub || !sub.graded) return err("과목을 찾을 수 없어요.");
-    const answers = b.answers;
-    if (!answers || typeof answers !== "object") return err("답안을 입력해 주세요.");
-
-    const ansJson = JSON.stringify(answers);
-    await env.DB.prepare(
-      "INSERT INTO student_answers(subject_id,user_id,answers_json,graded_score,notified,created_at) VALUES(?,?,?,NULL,0,?) ON CONFLICT(subject_id,user_id) DO UPDATE SET answers_json=excluded.answers_json, graded_score=NULL, notified=0, created_at=excluded.created_at"
-    ).bind(sub.id, user.id, ansJson, now()).run();
-
-    // 이미 관리자가 정답지를 등록해 두었다면 즉시 자동 채점 및 등급컷 시스템 기입
-    const keyRow = await env.DB.prepare("SELECT answers_json FROM answer_keys WHERE subject_id=?").bind(sub.id).first();
-    let autoGradedScore = null;
-    if (keyRow) {
-      const answerKey = JSON.parse(keyRow.answers_json);
-      autoGradedScore = await gradeAndApplyStudent(env, sub.id, user.id, answers, answerKey);
-      // 방금 즉시 채점되었으므로 notified=1 처리 후 바로 응답으로 알림 전달
-      await env.DB.prepare("UPDATE student_answers SET notified=1 WHERE subject_id=? AND user_id=?").bind(sub.id, user.id).run();
-    }
-    await log(env, user.id, "submit_answer", sub.id, ip);
-    return json({ ok: true, autoGradedScore });
-  }
-
   if (method === "GET" && path === "/api/stats") {
     const sub = SUBJECT_MAP[url.searchParams.get("subject")];
     if (!sub || !sub.graded) return err("과목을 찾을 수 없어요.", 404);
@@ -561,22 +477,27 @@ async function handle(req, env, url) {
   const validCategory = (c) => c === "free" || (SUBJECT_MAP[c] && true);
 
   if (method === "GET" && path === "/api/posts") {
-    const cat = url.searchParams.get("category") || "free";
-    if (!validCategory(cat)) return err("게시판을 찾을 수 없어요.", 404);
+    const cat = url.searchParams.get("category") || "all";
+    if (cat !== "all" && !validCategory(cat)) return err("게시판을 찾을 수 없어요.", 404);
     const page = Math.max(0, parseInt(url.searchParams.get("page") || "0", 10) || 0);
-    const rows = await env.DB.prepare(
-      `SELECT p.id,p.title,p.views,p.created_at,p.hidden,u.id uid,u.role,
+    const whereClause = cat === "all"
+      ? `WHERE 1=1 ${isAdmin ? "" : "AND p.hidden=0 AND u.suspended=0"}`
+      : `WHERE p.category=? ${isAdmin ? "" : "AND p.hidden=0 AND u.suspended=0"}`;
+    const stmt = env.DB.prepare(
+      `SELECT p.id,p.category,p.title,p.views,p.created_at,p.hidden,u.id uid,u.role,
         (SELECT COUNT(*) FROM comments c WHERE c.post_id=p.id AND c.hidden=0) cc,
         (SELECT COUNT(*) FROM post_reactions pr WHERE pr.post_id=p.id) lkc,
         (SELECT COUNT(*) FROM reports r WHERE r.target_type='post' AND r.target_id=p.id) rc
        FROM posts p JOIN users u ON u.id=p.user_id
-       WHERE p.category=? ${isAdmin ? "" : "AND p.hidden=0 AND u.suspended=0"}
+       ${whereClause}
        ORDER BY p.id DESC LIMIT 31 OFFSET ?`
-    )
-      .bind(cat, page * 30)
-      .all();
+    );
+    const rows = cat === "all"
+      ? await stmt.bind(page * 30).all()
+      : await stmt.bind(cat, page * 30).all();
     const list = rows.results.slice(0, 30).map((r) => ({
       id: r.id,
+      category: r.category,
       title: r.title,
       views: r.views || 0,
       createdAt: r.created_at,
@@ -745,6 +666,40 @@ async function handle(req, env, url) {
     const e = needAdmin();
     if (e) return e;
 
+    // 관리자 전용 콘솔 명령어 처리 (/공지 내용, /공지삭제 ID, /도움말)
+    if (method === "POST" && path === "/api/admin/console") {
+      const b = await readBody(req);
+      const rawCmd = String(b.command || "").trim();
+      if (!rawCmd) return err("명령어를 입력해 주세요.");
+
+      if (rawCmd.startsWith("/공지 ")) {
+        const msg = rawCmd.slice(4).trim();
+        if (!msg) return err("공지 내용을 입력해 주세요. 예: /공지 내일 1교시 수학 시험입니다.");
+        const r = await env.DB.prepare("INSERT INTO notices(content, created_at) VALUES(?, ?)").bind(msg, now()).run();
+        await log(env, user.id, "admin_notice", msg.slice(0, 80), ip);
+        return json({ ok: true, output: `[공지 등록 완료 #${r.meta.last_row_id}] "${msg}" — 상단 알림 버튼에 즉시 반영되었습니다.` });
+      }
+      if (rawCmd.startsWith("/공지삭제 ")) {
+        const nid = Number(rawCmd.slice(6).trim());
+        if (!nid) return err("삭제할 공지 번호를 입력해 주세요. 예: /공지삭제 1");
+        await env.DB.prepare("DELETE FROM notices WHERE id=?").bind(nid).run();
+        await log(env, user.id, "admin_del_notice", String(nid), ip);
+        return json({ ok: true, output: `[공지 #${nid} 삭제 완료]` });
+      }
+      if (rawCmd === "/도움말" || rawCmd === "/help") {
+        return json({
+          ok: true,
+          output: "사용 가능한 명령어:\n• /공지 (하고싶은말) : 상단 알림 버튼에 새 공지를 즉시 띄웁니다.\n• /공지삭제 (번호) : 해당 번호의 공지를 삭제합니다."
+        });
+      }
+      return err("알 수 없는 명령어입니다. '/공지 하고싶은말' 또는 '/도움말'을 입력해 보세요.");
+    }
+
+    if (method === "DELETE" && (m = path.match(/^\/api\/admin\/notices\/(\d+)$/))) {
+      await env.DB.prepare("DELETE FROM notices WHERE id=?").bind(Number(m[1])).run();
+      return json({ ok: true });
+    }
+
     // 오늘의 시험 관리
     if (method === "POST" && path === "/api/admin/today") {
       const b = await readBody(req);
@@ -768,41 +723,6 @@ async function handle(req, env, url) {
     if (method === "DELETE" && (m = path.match(/^\/api\/admin\/today\/(\d+)$/))) {
       await env.DB.prepare("DELETE FROM today_exams WHERE id=?").bind(Number(m[1])).run();
       return json({ ok: true });
-    }
-
-    // 관리자 정답지 등록 및 일괄 자동 채점
-    if (method === "GET" && path === "/api/admin/answer-key") {
-      const subId = url.searchParams.get("subject");
-      const row = await env.DB.prepare("SELECT answers_json, updated_at FROM answer_keys WHERE subject_id=?").bind(subId).first();
-      const subCount = await env.DB.prepare("SELECT COUNT(*) c FROM student_answers WHERE subject_id=?").bind(subId).first();
-      return json({
-        key: row ? JSON.parse(row.answers_json) : [],
-        updatedAt: row?.updated_at || null,
-        submittedCount: subCount?.c || 0,
-      });
-    }
-
-    if (method === "POST" && path === "/api/admin/answer-key") {
-      const b = await readBody(req);
-      const sub = SUBJECT_MAP[b.subjectId];
-      if (!sub || !sub.graded) return err("과목을 찾을 수 없어요.");
-      const items = Array.isArray(b.items) ? b.items : [];
-      if (items.length === 0) return err("최소 1문항 이상의 정답과 배점을 입력해 주세요.");
-
-      await env.DB.prepare(
-        "INSERT INTO answer_keys(subject_id, answers_json, updated_at) VALUES(?,?,?) ON CONFLICT(subject_id) DO UPDATE SET answers_json=excluded.answers_json, updated_at=excluded.updated_at"
-      ).bind(sub.id, JSON.stringify(items), now()).run();
-
-      // 기존에 답안을 제출해 둔 모든 학생을 자동 채점 & 점수표에 반영
-      const subs = await env.DB.prepare("SELECT user_id, answers_json FROM student_answers WHERE subject_id=?").bind(sub.id).all();
-      let gradedUsers = 0;
-      for (const st of subs.results) {
-        const parsed = JSON.parse(st.answers_json);
-        await gradeAndApplyStudent(env, sub.id, st.user_id, parsed, items);
-        gradedUsers++;
-      }
-      await log(env, user.id, "admin_answer_key", `${sub.id}:graded_${gradedUsers}`, ip);
-      return json({ ok: true, gradedUsers });
     }
 
     if (method === "GET" && path === "/api/admin/users") {
