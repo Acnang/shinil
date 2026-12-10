@@ -41,7 +41,7 @@ const nick = (role, uid) => (role === "admin" ? "관리자" : "학생" + (1000 +
 async function readBody(req) {
   try {
     const t = await req.text();
-    if (t.length > 20000) return {};
+    if (t.length > 50000) return {};
     return JSON.parse(t || "{}");
   } catch {
     return {};
@@ -54,7 +54,6 @@ async function log(env, userId, action, detail, ip) {
     .run();
 }
 
-// 최근 windowSec 안에 같은 행동이 max번 이상이면 true
 async function limited(env, action, { ip, userId }, windowSec, max) {
   const since = now() - windowSec;
   let row;
@@ -84,7 +83,6 @@ async function ensureAdmin(env) {
       .bind(pw, salt, now())
       .run();
   }
-  // 비밀번호(비밀값)가 아직 없으면 다음 요청 때 다시 시도하도록 표시하지 않음
   if (a || env.ADMIN_PASSWORD) adminChecked = true;
 }
 
@@ -103,14 +101,13 @@ async function startSession(env, userId) {
   await env.DB.prepare("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)")
     .bind(await sha256(token), userId, now() + SESSION_SEC)
     .run();
-  // 오래된 세션 정리
   await env.DB.prepare("DELETE FROM sessions WHERE expires_at<?").bind(now()).run();
   return `sid=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_SEC}`;
 }
 
 const meView = (u) => (u ? { id: u.id, username: u.username, role: u.role, nick: nick(u.role, u.id), suspended: !!u.suspended } : null);
 
-/* ---------- stats ---------- */
+/* ---------- stats & auto-grading ---------- */
 async function loadScores(env, subjectId, verifiedOnly) {
   const rows = await env.DB.prepare(
     `SELECT s.score, s.user_id FROM scores s LEFT JOIN users u ON u.id=s.user_id
@@ -121,12 +118,45 @@ async function loadScores(env, subjectId, verifiedOnly) {
   return rows.results;
 }
 
+function calculateGradedScore(studentAnswers, answerKey) {
+  // answerKey: [{ q: 1, ans: "3", pts: 4.5 }, ...]
+  // studentAnswers: { "1": "3", "2": "1", ... }
+  let total = 0;
+  for (const item of answerKey) {
+    const qKey = String(item.q);
+    const correctAns = String(item.ans || "").trim();
+    const userAns = String(studentAnswers[qKey] || "").trim();
+    if (correctAns !== "" && userAns === correctAns) {
+      total += Number(item.pts || 0);
+    }
+  }
+  return Math.round(total * 100) / 100;
+}
+
+async function gradeAndApplyStudent(env, subjectId, userId, studentAnswers, answerKey) {
+  const score = calculateGradedScore(studentAnswers, answerKey);
+  await env.DB.batch([
+    env.DB.prepare(
+      "UPDATE student_answers SET graded_score=?, notified=0 WHERE subject_id=? AND user_id=?"
+    ).bind(score, subjectId, userId),
+    env.DB.prepare(
+      "INSERT INTO scores(subject_id,score,user_id,source,created_at) VALUES(?,?,?,'auto',?) ON CONFLICT(subject_id,user_id) DO UPDATE SET score=excluded.score, source='auto', created_at=excluded.created_at"
+    ).bind(subjectId, score, userId, now()),
+  ]);
+  return score;
+}
+
 /* ---------- main ---------- */
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (!url.pathname.startsWith("/api/")) {
-      return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" } });
+      return new Response(PAGE, {
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store, no-cache, must-revalidate",
+        },
+      });
     }
     try {
       return await handle(req, env, url);
@@ -151,11 +181,76 @@ async function handle(req, env, url) {
   const needAdmin = () => (isAdmin ? null : err("권한이 없어요.", 403));
   let m;
 
-  /* --- public info --- */
+  /* --- 실시간 접속자 하트비트 --- */
+  if (method === "POST" && path === "/api/ping") {
+    const b = await readBody(req);
+    const vid = String(b.visitorId || ip).slice(0, 64);
+    const ts = now();
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO active_visitors(visitor_id, last_seen) VALUES(?, ?) ON CONFLICT(visitor_id) DO UPDATE SET last_seen=excluded.last_seen").bind(vid, ts),
+      env.DB.prepare("DELETE FROM active_visitors WHERE last_seen < ?").bind(ts - 90),
+    ]);
+    const row = await env.DB.prepare("SELECT COUNT(*) c FROM active_visitors").first();
+    return json({ online: Math.max(1, row?.c || 1) });
+  }
+
+  /* --- public info & 오늘의 시험 --- */
   if (method === "GET" && path === "/api/subjects") {
     return json({ open: GRADES_OPEN, subjects: SUBJECTS });
   }
-  if (method === "GET" && path === "/api/me") return json({ me: meView(user) });
+
+  if (method === "GET" && path === "/api/me") {
+    let notifications = [];
+    if (user) {
+      const rows = await env.DB.prepare(
+        "SELECT id, subject_id, graded_score FROM student_answers WHERE user_id=? AND graded_score IS NOT NULL AND notified=0"
+      ).bind(user.id).all();
+      notifications = rows.results.map((r) => ({
+        id: r.id,
+        subjectId: r.subject_id,
+        subjectName: SUBJECT_MAP[r.subject_id]?.name || r.subject_id,
+        score: r.graded_score,
+      }));
+    }
+    return json({ me: meView(user), notifications });
+  }
+
+  if (method === "POST" && path === "/api/notifications/ack") {
+    const e = needUser();
+    if (e) return e;
+    await env.DB.prepare("UPDATE student_answers SET notified=1 WHERE user_id=? AND graded_score IS NOT NULL").bind(user.id).run();
+    return json({ ok: true });
+  }
+
+  if (method === "GET" && path === "/api/today") {
+    const exams = await env.DB.prepare("SELECT * FROM today_exams ORDER BY sort_order ASC, id ASC").all();
+    const list = [];
+    for (const ex of exams.results) {
+      const sub = SUBJECT_MAP[ex.subject_id];
+      if (!sub) continue;
+      const rows = await loadScores(env, sub.id, false);
+      const st = computeStats(rows.map((r) => r.score));
+      const diffRows = await env.DB.prepare("SELECT level, COUNT(*) c FROM difficulty_votes WHERE subject_id=? GROUP BY level").bind(sub.id).all();
+      let topDiff = null;
+      let maxCnt = 0;
+      for (const dr of diffRows.results) {
+        if (dr.c > maxCnt) {
+          maxCnt = dr.c;
+          topDiff = { level: dr.level, count: dr.c };
+        }
+      }
+      list.push({
+        id: ex.id,
+        subjectId: sub.id,
+        subjectName: sub.name,
+        period: ex.period,
+        status: ex.status,
+        stats: st,
+        topDifficulty: topDiff,
+      });
+    }
+    return json({ exams: list });
+  }
 
   /* --- signup / login --- */
   if (method === "POST" && path === "/api/signup") {
@@ -182,7 +277,7 @@ async function handle(req, env, url) {
         .run();
       id = r.meta.last_row_id;
     } catch (e) {
-      if (String(e.message || e).includes("UNIQUE")) return err("이미 사용 중인 아이디이거나, 이미 가입된 학번이에요. 학번 도용이 의심되면 관리자에게 알려 주세요.", 409);
+      if (String(e.message || e).includes("UNIQUE")) return err("이미 사용 중인 아이디이거나, 이미 가입된 학번이에요.", 409);
       throw e;
     }
     await log(env, id, "signup", username, ip);
@@ -231,7 +326,7 @@ async function handle(req, env, url) {
     return json({ ok: true });
   }
 
-  /* --- scores --- */
+  /* --- scores & difficulty votes --- */
   if (method === "POST" && path === "/api/scores") {
     const b = await readBody(req);
     const sub = SUBJECT_MAP[b.subjectId];
@@ -245,24 +340,88 @@ async function handle(req, env, url) {
       const e = needActive();
       if (e) return e;
       await env.DB.prepare(
-        "INSERT INTO scores(subject_id,score,user_id,created_at) VALUES(?,?,?,?) ON CONFLICT(subject_id,user_id) DO UPDATE SET score=excluded.score, created_at=excluded.created_at"
+        "INSERT INTO scores(subject_id,score,user_id,source,created_at) VALUES(?,?,?,'manual',?) ON CONFLICT(subject_id,user_id) DO UPDATE SET score=excluded.score, source='manual', created_at=excluded.created_at"
       )
         .bind(sub.id, rounded, user.id, now())
         .run();
-      // 같은 기기에서 익명으로 넣은 같은 과목 점수는 중복 방지를 위해 제거
       if (deviceHash) await env.DB.prepare("DELETE FROM scores WHERE subject_id=? AND device_hash=? AND user_id IS NULL").bind(sub.id, deviceHash).run();
       await log(env, user.id, "score", `${sub.id}`, ip);
     } else {
       if (!deviceHash) return err("기기 정보를 확인할 수 없어요. 새로고침 후 다시 시도해 주세요.");
       if (await limited(env, "anon_score", { ip }, 600, 150)) return err("입력이 너무 많아요. 잠시 후 다시 시도해 주세요.", 429);
       await env.DB.prepare(
-        "INSERT INTO scores(subject_id,score,device_hash,created_at) VALUES(?,?,?,?) ON CONFLICT(subject_id,device_hash) DO UPDATE SET score=excluded.score, created_at=excluded.created_at"
+        "INSERT INTO scores(subject_id,score,device_hash,source,created_at) VALUES(?,?,?,'manual',?) ON CONFLICT(subject_id,device_hash) DO UPDATE SET score=excluded.score, source='manual', created_at=excluded.created_at"
       )
         .bind(sub.id, rounded, deviceHash, now())
         .run();
       await log(env, null, "anon_score", `${sub.id}`, ip);
     }
     return json({ ok: true });
+  }
+
+  // 난이도 투표 (1~5)
+  if (method === "POST" && path === "/api/difficulty") {
+    const b = await readBody(req);
+    const sub = SUBJECT_MAP[b.subjectId];
+    if (!sub) return err("과목을 찾을 수 없어요.");
+    const level = Number(b.level);
+    if (![1, 2, 3, 4, 5].includes(level)) return err("난이도 선택값이 올바르지 않아요.");
+    const deviceHash = typeof b.deviceId === "string" && b.deviceId.length >= 8 && b.deviceId.length <= 64 ? await sha256("dev:" + b.deviceId) : null;
+    if (user) {
+      const e = needActive();
+      if (e) return e;
+      await env.DB.prepare(
+        "INSERT INTO difficulty_votes(subject_id,level,user_id,created_at) VALUES(?,?,?,?) ON CONFLICT(subject_id,user_id) DO UPDATE SET level=excluded.level, created_at=excluded.created_at"
+      ).bind(sub.id, level, user.id, now()).run();
+      if (deviceHash) await env.DB.prepare("DELETE FROM difficulty_votes WHERE subject_id=? AND device_hash=? AND user_id IS NULL").bind(sub.id, deviceHash).run();
+    } else {
+      if (!deviceHash) return err("기기 정보를 확인할 수 없어요.");
+      await env.DB.prepare(
+        "INSERT INTO difficulty_votes(subject_id,level,device_hash,created_at) VALUES(?,?,?,?) ON CONFLICT(subject_id,device_hash) DO UPDATE SET level=excluded.level, created_at=excluded.created_at"
+      ).bind(sub.id, level, deviceHash, now()).run();
+    }
+    return json({ ok: true });
+  }
+
+  /* --- 내 답안 올리기 (자동 채점 연동) --- */
+  if (method === "GET" && path === "/api/my-answers") {
+    const e = needUser();
+    if (e) return e;
+    const subId = url.searchParams.get("subject");
+    const row = await env.DB.prepare("SELECT answers_json, graded_score, created_at FROM student_answers WHERE subject_id=? AND user_id=?")
+      .bind(subId, user.id).first();
+    const keyRow = await env.DB.prepare("SELECT updated_at FROM answer_keys WHERE subject_id=?").bind(subId).first();
+    return json({
+      saved: row ? { answers: JSON.parse(row.answers_json), gradedScore: row.graded_score, createdAt: row.created_at } : null,
+      hasAnswerKey: !!keyRow,
+    });
+  }
+
+  if (method === "POST" && path === "/api/my-answers") {
+    const e = needActive();
+    if (e) return e;
+    const b = await readBody(req);
+    const sub = SUBJECT_MAP[b.subjectId];
+    if (!sub || !sub.graded) return err("과목을 찾을 수 없어요.");
+    const answers = b.answers;
+    if (!answers || typeof answers !== "object") return err("답안을 입력해 주세요.");
+
+    const ansJson = JSON.stringify(answers);
+    await env.DB.prepare(
+      "INSERT INTO student_answers(subject_id,user_id,answers_json,graded_score,notified,created_at) VALUES(?,?,?,NULL,0,?) ON CONFLICT(subject_id,user_id) DO UPDATE SET answers_json=excluded.answers_json, graded_score=NULL, notified=0, created_at=excluded.created_at"
+    ).bind(sub.id, user.id, ansJson, now()).run();
+
+    // 이미 관리자가 정답지를 등록해 두었다면 즉시 자동 채점 및 등급컷 시스템 기입
+    const keyRow = await env.DB.prepare("SELECT answers_json FROM answer_keys WHERE subject_id=?").bind(sub.id).first();
+    let autoGradedScore = null;
+    if (keyRow) {
+      const answerKey = JSON.parse(keyRow.answers_json);
+      autoGradedScore = await gradeAndApplyStudent(env, sub.id, user.id, answers, answerKey);
+      // 방금 즉시 채점되었으므로 notified=1 처리 후 바로 응답으로 알림 전달
+      await env.DB.prepare("UPDATE student_answers SET notified=1 WHERE subject_id=? AND user_id=?").bind(sub.id, user.id).run();
+    }
+    await log(env, user.id, "submit_answer", sub.id, ip);
+    return json({ ok: true, autoGradedScore });
   }
 
   if (method === "GET" && path === "/api/stats") {
@@ -276,33 +435,69 @@ async function handle(req, env, url) {
       verified: rows.filter((r) => r.user_id != null).length,
       anon: rows.filter((r) => r.user_id == null).length,
     };
-    // 내 점수
+
+    // 난이도 집계
+    const diffRows = await env.DB.prepare("SELECT level, COUNT(*) c FROM difficulty_votes WHERE subject_id=? GROUP BY level").bind(sub.id).all();
+    const diffCounts = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    let diffTotal = 0;
+    for (const r of diffRows.results) {
+      diffCounts[r.level] = r.c;
+      diffTotal += r.c;
+    }
+
     let mine = null;
+    let myDiff = null;
     if (user) {
       const r = await env.DB.prepare("SELECT score FROM scores WHERE subject_id=? AND user_id=?").bind(sub.id, user.id).first();
       mine = r?.score ?? null;
+      const dr = await env.DB.prepare("SELECT level FROM difficulty_votes WHERE subject_id=? AND user_id=?").bind(sub.id, user.id).first();
+      myDiff = dr?.level ?? null;
     } else {
       const d = url.searchParams.get("deviceId") || "";
       if (d.length >= 8 && d.length <= 64) {
-        const r = await env.DB.prepare("SELECT score FROM scores WHERE subject_id=? AND device_hash=? AND user_id IS NULL")
-          .bind(sub.id, await sha256("dev:" + d))
-          .first();
+        const dh = await sha256("dev:" + d);
+        const r = await env.DB.prepare("SELECT score FROM scores WHERE subject_id=? AND device_hash=? AND user_id IS NULL").bind(sub.id, dh).first();
         mine = r?.score ?? null;
+        const dr = await env.DB.prepare("SELECT level FROM difficulty_votes WHERE subject_id=? AND device_hash=? AND user_id IS NULL").bind(sub.id, dh).first();
+        myDiff = dr?.level ?? null;
       }
     }
     const myInfo = mine != null && st.n > 0 ? { score: mine, grade: gradeOf(mine, st.cuts), rank: rankOf(mine, scores) } : null;
-    return json({ subject: sub, stats: st, counts, mine, myInfo });
+    return json({ subject: sub, stats: st, counts, mine, myInfo, difficulty: { counts: diffCounts, total: diffTotal, mine: myDiff } });
   }
 
   if (method === "GET" && path === "/api/summary") {
     const rows = await env.DB.prepare(
-      `SELECT s.subject_id, COUNT(*) n, AVG(s.score) avg FROM scores s LEFT JOIN users u ON u.id=s.user_id
+      `SELECT s.subject_id, COUNT(*) n, AVG(s.score) avg, MAX(s.score) max, MIN(s.score) min
+       FROM scores s LEFT JOIN users u ON u.id=s.user_id
        WHERE s.user_id IS NULL OR u.suspended=0 GROUP BY s.subject_id`
     ).all();
-    return json({ summary: Object.fromEntries(rows.results.map((r) => [r.subject_id, { n: r.n, avg: Math.round(r.avg * 100) / 100 }])) });
+    const diffRows = await env.DB.prepare(
+      `SELECT subject_id, level, COUNT(*) c FROM difficulty_votes GROUP BY subject_id, level`
+    ).all();
+    const diffMap = {};
+    for (const r of diffRows.results) {
+      if (!diffMap[r.subject_id]) diffMap[r.subject_id] = { counts: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }, total: 0 };
+      diffMap[r.subject_id].counts[r.level] = r.c;
+      diffMap[r.subject_id].total += r.c;
+    }
+    return json({
+      summary: Object.fromEntries(
+        rows.results.map((r) => [
+          r.subject_id,
+          {
+            n: r.n,
+            avg: Math.round(r.avg * 100) / 100,
+            max: r.max,
+            min: r.min,
+          },
+        ])
+      ),
+      difficulty: diffMap,
+    });
   }
 
-  /* --- community --- */
+  /* --- community & reactions --- */
   const validCategory = (c) => c === "free" || (SUBJECT_MAP[c] && true);
 
   if (method === "GET" && path === "/api/posts") {
@@ -312,6 +507,7 @@ async function handle(req, env, url) {
     const rows = await env.DB.prepare(
       `SELECT p.id,p.title,p.created_at,p.hidden,u.id uid,u.role,
         (SELECT COUNT(*) FROM comments c WHERE c.post_id=p.id AND c.hidden=0) cc,
+        (SELECT COUNT(*) FROM post_reactions pr WHERE pr.post_id=p.id) lkc,
         (SELECT COUNT(*) FROM reports r WHERE r.target_type='post' AND r.target_id=p.id) rc
        FROM posts p JOIN users u ON u.id=p.user_id
        WHERE p.category=? ${isAdmin ? "" : "AND p.hidden=0 AND u.suspended=0"}
@@ -320,7 +516,14 @@ async function handle(req, env, url) {
       .bind(cat, page * 30)
       .all();
     const list = rows.results.slice(0, 30).map((r) => ({
-      id: r.id, title: r.title, createdAt: r.created_at, hidden: !!r.hidden, author: nick(r.role, r.uid), comments: r.cc, reports: isAdmin ? r.rc : undefined,
+      id: r.id,
+      title: r.title,
+      createdAt: r.created_at,
+      hidden: !!r.hidden,
+      author: nick(r.role, r.uid),
+      comments: r.cc,
+      likes: r.lkc,
+      reports: isAdmin ? r.rc : undefined,
     }));
     return json({ posts: list, more: rows.results.length > 30 });
   }
@@ -361,10 +564,56 @@ async function handle(req, env, url) {
     )
       .bind(id)
       .all();
+    const rxRows = await env.DB.prepare("SELECT reaction, user_id FROM post_reactions WHERE post_id=?").bind(id).all();
+    const reactions = { "👍": 0, "🔥": 0, "😢": 0, "👏": 0 };
+    const myReactions = [];
+    for (const r of rxRows.results) {
+      if (reactions[r.reaction] != null) reactions[r.reaction]++;
+      if (user && r.user_id === user.id) myReactions.push(r.reaction);
+    }
     return json({
-      post: { id: p.id, category: p.category, title: p.title, body: p.body, createdAt: p.created_at, hidden: !!p.hidden, author: nick(p.role, p.user_id), mine: user?.id === p.user_id, reports: isAdmin ? p.rc : undefined },
-      comments: cs.results.map((c) => ({ id: c.id, body: c.body, createdAt: c.created_at, hidden: !!c.hidden, author: nick(c.role, c.user_id), mine: user?.id === c.user_id, reports: isAdmin ? c.rc : undefined })),
+      post: {
+        id: p.id,
+        category: p.category,
+        title: p.title,
+        body: p.body,
+        createdAt: p.created_at,
+        hidden: !!p.hidden,
+        author: nick(p.role, p.user_id),
+        mine: user?.id === p.user_id,
+        reports: isAdmin ? p.rc : undefined,
+        reactions,
+        myReactions,
+      },
+      comments: cs.results.map((c) => ({
+        id: c.id,
+        body: c.body,
+        createdAt: c.created_at,
+        hidden: !!c.hidden,
+        author: nick(c.role, c.user_id),
+        mine: user?.id === c.user_id,
+        reports: isAdmin ? c.rc : undefined,
+      })),
     });
+  }
+
+  if (method === "POST" && path === "/api/posts/react") {
+    const e = needActive();
+    if (e) return e;
+    const b = await readBody(req);
+    const postId = Number(b.postId);
+    const reaction = String(b.reaction || "");
+    if (!["👍", "🔥", "😢", "👏"].includes(reaction)) return err("지원하지 않는 반응이에요.");
+    const exists = await env.DB.prepare("SELECT 1 FROM post_reactions WHERE post_id=? AND user_id=? AND reaction=?")
+      .bind(postId, user.id, reaction).first();
+    if (exists) {
+      await env.DB.prepare("DELETE FROM post_reactions WHERE post_id=? AND user_id=? AND reaction=?")
+        .bind(postId, user.id, reaction).run();
+    } else {
+      await env.DB.prepare("INSERT INTO post_reactions(post_id,user_id,reaction,created_at) VALUES(?,?,?,?)")
+        .bind(postId, user.id, reaction, now()).run();
+    }
+    return json({ ok: true });
   }
 
   if (method === "POST" && path === "/api/comments") {
@@ -413,6 +662,7 @@ async function handle(req, env, url) {
     if (table === "posts") {
       await env.DB.batch([
         env.DB.prepare("DELETE FROM comments WHERE post_id=?").bind(id),
+        env.DB.prepare("DELETE FROM post_reactions WHERE post_id=?").bind(id),
         env.DB.prepare("DELETE FROM reports WHERE target_type='post' AND target_id=?").bind(id),
         env.DB.prepare("DELETE FROM posts WHERE id=?").bind(id),
       ]);
@@ -430,6 +680,66 @@ async function handle(req, env, url) {
   if (path.startsWith("/api/admin/")) {
     const e = needAdmin();
     if (e) return e;
+
+    // 오늘의 시험 관리
+    if (method === "POST" && path === "/api/admin/today") {
+      const b = await readBody(req);
+      const sub = SUBJECT_MAP[b.subjectId];
+      if (!sub) return err("과목을 선택해 주세요.");
+      const period = String(b.period || "1교시").trim().slice(0, 20);
+      const status = String(b.status || "진행중").trim().slice(0, 20);
+      await env.DB.prepare("INSERT INTO today_exams(subject_id, period, status, sort_order) VALUES(?,?,?,?)")
+        .bind(sub.id, period, status, Number(b.sortOrder || 0)).run();
+      await log(env, user.id, "admin_add_today", `${sub.id}:${period}`, ip);
+      return json({ ok: true });
+    }
+
+    if (method === "POST" && path === "/api/admin/today/update") {
+      const b = await readBody(req);
+      await env.DB.prepare("UPDATE today_exams SET status=?, period=? WHERE id=?")
+        .bind(String(b.status || "진행중"), String(b.period || "1교시"), Number(b.id)).run();
+      return json({ ok: true });
+    }
+
+    if (method === "DELETE" && (m = path.match(/^\/api\/admin\/today\/(\d+)$/))) {
+      await env.DB.prepare("DELETE FROM today_exams WHERE id=?").bind(Number(m[1])).run();
+      return json({ ok: true });
+    }
+
+    // 관리자 정답지 등록 및 일괄 자동 채점
+    if (method === "GET" && path === "/api/admin/answer-key") {
+      const subId = url.searchParams.get("subject");
+      const row = await env.DB.prepare("SELECT answers_json, updated_at FROM answer_keys WHERE subject_id=?").bind(subId).first();
+      const subCount = await env.DB.prepare("SELECT COUNT(*) c FROM student_answers WHERE subject_id=?").bind(subId).first();
+      return json({
+        key: row ? JSON.parse(row.answers_json) : [],
+        updatedAt: row?.updated_at || null,
+        submittedCount: subCount?.c || 0,
+      });
+    }
+
+    if (method === "POST" && path === "/api/admin/answer-key") {
+      const b = await readBody(req);
+      const sub = SUBJECT_MAP[b.subjectId];
+      if (!sub || !sub.graded) return err("과목을 찾을 수 없어요.");
+      const items = Array.isArray(b.items) ? b.items : [];
+      if (items.length === 0) return err("최소 1문항 이상의 정답과 배점을 입력해 주세요.");
+
+      await env.DB.prepare(
+        "INSERT INTO answer_keys(subject_id, answers_json, updated_at) VALUES(?,?,?) ON CONFLICT(subject_id) DO UPDATE SET answers_json=excluded.answers_json, updated_at=excluded.updated_at"
+      ).bind(sub.id, JSON.stringify(items), now()).run();
+
+      // 기존에 답안을 제출해 둔 모든 학생을 자동 채점 & 점수표에 반영
+      const subs = await env.DB.prepare("SELECT user_id, answers_json FROM student_answers WHERE subject_id=?").bind(sub.id).all();
+      let gradedUsers = 0;
+      for (const st of subs.results) {
+        const parsed = JSON.parse(st.answers_json);
+        await gradeAndApplyStudent(env, sub.id, st.user_id, parsed, items);
+        gradedUsers++;
+      }
+      await log(env, user.id, "admin_answer_key", `${sub.id}:graded_${gradedUsers}`, ip);
+      return json({ ok: true, gradedUsers });
+    }
 
     if (method === "GET" && path === "/api/admin/users") {
       const rows = await env.DB.prepare(
@@ -485,7 +795,7 @@ async function handle(req, env, url) {
       const sub = SUBJECT_MAP[url.searchParams.get("subject")];
       if (!sub) return err("과목을 찾을 수 없어요.", 404);
       const rows = await env.DB.prepare(
-        "SELECT s.id,s.score,s.user_id,u.username,s.created_at FROM scores s LEFT JOIN users u ON u.id=s.user_id WHERE s.subject_id=? ORDER BY s.score DESC LIMIT 1000"
+        "SELECT s.id,s.score,s.source,s.user_id,u.username,s.created_at FROM scores s LEFT JOIN users u ON u.id=s.user_id WHERE s.subject_id=? ORDER BY s.score DESC LIMIT 1000"
       ).bind(sub.id).all();
       return json({ scores: rows.results });
     }

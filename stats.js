@@ -1,8 +1,6 @@
 // 5등급제 상대평가: 누적 비율 10 / 34 / 66 / 90 / 100 (%)
 export const CUM_PCT = [10, 34, 66, 90, 100];
 
-// scores: number[] → 통계와 등급컷
-// cuts[k] = (k+1)등급이 되기 위한 최저 점수(이상). 5등급은 나머지 전부.
 export function computeStats(scores) {
   const n = scores.length;
   if (n === 0) return { n: 0, avg: null, max: null, min: null, median: null, cuts: [null, null, null, null], enough: false };
@@ -26,7 +24,6 @@ export function gradeOf(score, cuts) {
   return 5;
 }
 
-// 같은 점수는 같은 석차(동점 최고 석차)
 export function rankOf(score, scores) {
   return scores.filter((x) => x > score).length + 1;
 }
